@@ -98,10 +98,22 @@ const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN bg_token TEXT`,        // personal ID for sharing with the screen off (Traccar Client app)
   `ALTER TABLE users ADD COLUMN bg_bus TEXT`,          // the bus that app shares for
   `CREATE UNIQUE INDEX IF NOT EXISTS users_bg ON users (bg_token) WHERE bg_token IS NOT NULL`,
+  // tracking engine (server/_track.js): where the bus is along its route, which way it drives, who leads
+  `ALTER TABLE positions ADD COLUMN s REAL`,           // metres along the route from its first stop
+  `ALTER TABLE positions ADD COLUMN dir INTEGER`,      // 1 = toward campus, -1 = away from campus
+  `ALTER TABLE positions ADD COLUMN src TEXT`,         // who leads: 'device' or a rider's user id (never sent to students)
+  `ALTER TABLE positions ADD COLUMN seen_at INTEGER`,  // server time the leader last sent
+  `ALTER TABLE positions ADD COLUMN still_since INTEGER`, // standing still since (traffic jam, waiting at a stop)
+  `ALTER TABLE positions ADD COLUMN off REAL`,         // metres from the route's road
+  `ALTER TABLE positions ADD COLUMN route_id TEXT`,    // route the position was matched to
+  `ALTER TABLE share_sessions ADD COLUMN fix_ts INTEGER`,  // when the last accepted fix was taken (not received)
+  `ALTER TABLE share_sessions ADD COLUMN dir INTEGER`,     // this rider's travel direction along the route
+  `ALTER TABLE share_sessions ADD COLUMN anchor_s REAL`,   // where the rider last moved (for "got off the bus")
+  `ALTER TABLE share_sessions ADD COLUMN moved_at INTEGER`,
 ];
 
 // Bump SCHEMA_V whenever SCHEMA or MIGRATIONS change.
-const SCHEMA_V = '10';
+const SCHEMA_V = '11';
 // Create any missing tables once per serverless instance (cheap: CREATE TABLE IF NOT EXISTS).
 let _schema;
 export function ensureSchema() {
@@ -204,21 +216,3 @@ export const bearer = req => (req.headers.authorization || '').replace(/^Bearer\
 
 /* ---------- input ---------- */
 export const num = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
-
-/** Verifies a bus token and stores its latest position. */
-export async function saveFix({ token, lat, lng, speed, heading, acc, ts }) {
-  await ensureSchema();
-  lat = num(lat, -90, 90); lng = num(lng, -180, 180);
-  if (lat === null || lng === null || !token) return { status: 400, error: 'Bad request' };
-  const r = await db().execute({ sql: 'SELECT id FROM buses WHERE token_hash = ?', args: [sha256(token)] });
-  if (!r.rows[0]) return { status: 401, error: 'Invalid token' };
-  const now = Date.now();
-  let t = Number(ts); if (!Number.isFinite(t) || Math.abs(t - now) > 5 * 60e3) t = now; // use server time if the phone clock is wrong
-  await db().execute({
-    sql: `INSERT INTO positions (bus_id, lat, lng, speed, heading, acc, ts, source) VALUES (?,?,?,?,?,?,?,'device')
-          ON CONFLICT(bus_id) DO UPDATE SET lat=excluded.lat, lng=excluded.lng, speed=excluded.speed,
-          heading=excluded.heading, acc=excluded.acc, ts=excluded.ts, source='device' WHERE excluded.ts >= positions.ts`,
-    args: [r.rows[0].id, lat, lng, num(speed, 0, 80), num(heading, 0, 360), num(acc, 0, 5000), t],
-  });
-  return { status: 200, bus: r.rows[0].id };
-}

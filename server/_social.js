@@ -2,7 +2,7 @@
 // Everything is computed from a few small tables (contrib, trips, champions, treats, vouches); nothing runs on a timer:
 // last week's champions are crowned lazily by the first request of the new week.
 import { db, getSetting, setSetting } from './_lib.js';
-import { prepRoute, project } from './_geo.js';
+import { prepRoute } from './_geo.js';
 import { SITE } from './_config.js';
 
 /* ---------- Bangladesh time (UTC+6, no daylight saving) ---------- */
@@ -102,7 +102,9 @@ export const END_M = 150;
 /**
  * Update today's trip of a bus from a position s (metres along the route; 0 = far end, length = campus).
  * am trips end at campus, pm trips end at the far end. A trip becomes live once the bus is clearly away from its
- * destination, and arrives when it then reaches it. Returns the trip row.
+ * destination, and arrives when it then reaches it. Only called while the bus drives toward this trip's destination, so an
+ * arrived trip that is far from its destination again is a second round (buses that do two pick-up rounds): live again.
+ * Returns the trip row.
  */
 export async function tripTick(busId, leg, day, s, length, now, firstUser) {
   const away = Math.min(1000, length * 0.3);
@@ -111,31 +113,20 @@ export async function tripTick(busId, leg, day, s, length, now, firstUser) {
   await db().execute({ sql: `INSERT INTO trips (bus_id, day, leg, state) VALUES (?,?,?,'waiting') ON CONFLICT DO NOTHING`, args: [busId, day, leg] });
   const r = await db().execute({
     sql: `UPDATE trips SET
-        state = CASE WHEN state = 'waiting' AND ? THEN 'live' WHEN state = 'live' AND ? THEN 'arrived' ELSE state END,
+        state = CASE WHEN state = 'waiting' AND ? THEN 'live' WHEN state = 'live' AND ? THEN 'arrived'
+                     WHEN state = 'arrived' AND ? THEN 'live' ELSE state END,
         started_at = CASE WHEN state = 'waiting' AND ? THEN ? ELSE started_at END,
         arrived_at = CASE WHEN state = 'live' AND ? THEN ? ELSE arrived_at END,
         first_user = COALESCE(first_user, ?),
         seats = CASE WHEN state = 'live' AND ? THEN NULL ELSE seats END
       WHERE bus_id = ? AND day = ? AND leg = ? RETURNING *`,
-    args: [far ? 1 : 0, atEnd ? 1 : 0, far ? 1 : 0, now, atEnd ? 1 : 0, now, firstUser || null, atEnd ? 1 : 0, busId, day, leg],
+    args: [far ? 1 : 0, atEnd ? 1 : 0, far ? 1 : 0, far ? 1 : 0, now, atEnd ? 1 : 0, now, firstUser || null, atEnd ? 1 : 0, busId, day, leg],
   });
   return r.rows[0];
 }
 export async function tripOf(busId, day, leg) {
   return (await db().execute({ sql: 'SELECT * FROM trips WHERE bus_id = ? AND day = ? AND leg = ?', args: [busId, day, leg] })).rows[0] || null;
 }
-/** Official bus phone: keeps the trip state (live / arrived) up to date during the sharing windows. */
-export async function deviceTrip(busId, lat, lng) {
-  try {
-    const win = await windows(), t = bdNow(), leg = legAt(win, t.min);
-    if (!leg) return;
-    const route = await routeFor(busId); if (!route) return;
-    const p = project(route, lat, lng);
-    if (p.dist > 300) return;
-    await tripTick(busId, leg, t.day, p.s, route.length, Date.now(), null);
-  } catch (e) { console.error('deviceTrip', e); }
-}
-
 /* ---------- points ---------- */
 // 10 XP per km shared, +5 for being the first verified sharer of a trip, +15 for sharing a trip all the way to the end.
 // Boosts (double XP week) add "bonus metres" so the km shown stays honest. +2 XP per seat report, up to 3 per trip.

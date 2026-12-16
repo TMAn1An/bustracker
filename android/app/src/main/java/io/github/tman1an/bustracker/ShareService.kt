@@ -82,6 +82,7 @@ class ShareService : Service() {
     private var running = false
     private var xp = 0
     private var thanks = 0
+    private var live = false   // my phone is the one moving the bus for everyone (the server picks one per bus)
 
     private val callback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -105,7 +106,7 @@ class ShareService : Service() {
         busId = bus
         token = intent.getStringExtra("token") ?: ""
         site = (intent.getStringExtra("site") ?: BuildConfig.SITE_URL).trimEnd('/')
-        if (!running || wasOtherBus) { xp = 0; thanks = 0; lastSent = 0; lastSentLoc = null; startedAt = System.currentTimeMillis() }
+        if (!running || wasOtherBus) { xp = 0; thanks = 0; live = false; lastSent = 0; lastSentLoc = null; startedAt = System.currentTimeMillis() }
 
         createChannel()
         ServiceCompat.startForeground(this, NOTIFY_ID, notification("Getting your location…"),
@@ -129,7 +130,7 @@ class ShareService : Service() {
     }
 
     private fun base(): JSONObject = JSONObject()
-        .put("active", running).put("busId", busId).put("xp", xp).put("thanks", thanks).put("sentAt", lastSent)
+        .put("active", running).put("busId", busId).put("xp", xp).put("thanks", thanks).put("sentAt", lastSent).put("live", live)
         .apply {
             latest?.let {
                 put("lat", it.latitude); put("lng", it.longitude); put("acc", it.accuracy.toDouble()); put("fixAt", it.time)
@@ -149,6 +150,9 @@ class ShareService : Service() {
         lastSent = System.currentTimeMillis()
         val speed = speedOf(loc)
         val body = JSONObject().put("busId", busId).put("lat", loc.latitude).put("lng", loc.longitude).put("acc", loc.accuracy.toDouble())
+        // how old this fix is: the server orders fixes by it (a slow network delivers them late), immune to a wrong phone clock
+        val ageMs = ((android.os.SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000L).coerceIn(0L, 120_000L)
+        body.put("age", ageMs)
         if (speed != null) body.put("speed", speed.toDouble())
         if (loc.hasBearing() && (speed ?: 0f) > 1f) body.put("heading", loc.bearing.toDouble())
         val wake = (getSystemService(POWER_SERVICE) as PowerManager)
@@ -178,6 +182,7 @@ class ShareService : Service() {
         if (j == null) return
         if (j.has("xp")) xp = maxOf(xp, j.optInt("xp"))
         if (j.has("thanks")) thanks = j.optInt("thanks")
+        live = j.optBoolean("live", false)
         val status = j.optString("status")
         val message = j.optString("message")
         if (status == "arrived") { finish(message + if (xp > 0) " You earned $xp XP on this ride." else "", false); return }
