@@ -1,10 +1,10 @@
-import { saveFix } from './_lib.js';
-import { deviceTrip } from './_social.js';
+import { sha256, num, ensureSchema } from './_lib.js';
+import { deviceFix } from './_track.js';
 
-// The tracker page on the bus phone POSTs here: { token, lat, lng, speed (m/s), heading, acc, ts }
+// The tracker page on the bus phone POSTs here: { token, lat, lng, speed (m/s), heading, acc, age (ms since the fix) | ts }
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
-  const r = await saveFix(req.body || {});
-  if (r.bus) await deviceTrip(r.bus, Number(req.body.lat), Number(req.body.lng)); // trip live / arrived at campus
-  res.status(r.status).json(r.error ? { error: r.error } : { ok: true });
+  await ensureSchema();
+  const r = await deviceFix(req.body || {}, { sha256, num });
+  res.status(r.status).json(r.error ? { error: r.error } : { ok: true, role: r.role || null });
 }

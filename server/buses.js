@@ -9,7 +9,8 @@ export default async function handler(req, res) {
   await ensureSchema();
   const now = Date.now();
   const [pos, rev, trips, sharing, outbox] = await db().batch([
-    'SELECT bus_id AS id, lat, lng, speed, heading, ts, source FROM positions',
+    // dir: 1 toward campus / -1 away (from the tracking engine, server/_track.js); stillSince: standing still since (jam, stop)
+    'SELECT bus_id AS id, lat, lng, speed, heading, MIN(ts, COALESCE(seen_at, ts)) AS ts, source, dir, still_since AS stillSince FROM positions',
     `SELECT value FROM settings WHERE key = 'rev'`,
     { sql: 'SELECT bus_id, leg, state, started_at, arrived_at, thanks, seats, seats_at, seats_s FROM trips WHERE day = ?', args: [bdNow(now).day] },
     { sql: `SELECT bus_id, COUNT(*) AS n FROM share_sessions WHERE last_ts > ? AND status IN ('verified','backup') GROUP BY bus_id`, args: [now - 30e3] },

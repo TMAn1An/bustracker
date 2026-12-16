@@ -216,6 +216,8 @@
   }
   function render() {
     renderNotices();
+    // the bus I am looking at (route page, or followed on the map): its live location is polled a little more often
+    Feed.focus = view.name === 'route' ? (view.busId || (view.routeId && bestBus(busesOn(view.routeId))?.id) || null) : (map.follow && map.selected) || null;
     const body = $('#panelBody'), top = body.scrollTop;
     const html = shareBar() + ({ route: routeView, notices: noticesView, board: boardView, treats: treatsView, me: meView, user: userView, notify: notifyView, feedback: feedbackView }[view.name] || homeView)();
     if (body._html !== html) { if (body._view === view) morph(body, html); else body.innerHTML = html; body._html = html; body._view = view; }
@@ -461,6 +463,15 @@
     dlg.showModal();
   }
   const SH_CLASS = { verified: 'ok', backup: 'ok', checking: 'wait', starting: 'wait', weak_gps: 'wait', paused: 'wait', full: 'wait', no_gps: 'bad', off_route: 'bad', jump: 'bad', disagree: 'bad', wrong_way: 'bad' };
+  /** GPS → on the route → riding (400 m) → live: where my share is, at a glance */
+  function shareSteps() {
+    const st = Share.status, gps = !!Share.gps && Share.gps.acc <= 60, ok = st === 'verified' || st === 'backup';
+    if (['full', 'off_route', 'disagree', 'jump', 'paused'].includes(st)) return '';
+    const on = ok || st === 'checking', ride = ok ? 1 : Math.min(1, (Share.progress || 0) / 400);
+    const live = ok && (Share.live || st === 'backup' || Share.native);
+    const step = (done, cur, label) => `<li class="${done ? 'done' : cur ? 'cur' : ''}">${label}</li>`;
+    return `<ol class="shsteps">${step(gps || on, !gps, '📡 GPS')}${step(on, gps && !on, '🛣️ On route')}${step(ok, on && !ok, `🚌 Riding${!ok && on ? ` ${Math.round(ride * 400)}/400 m` : ''}`)}${step(live, ok && !live, ok && !live ? '✓ Standby' : '✓ Live')}</ol>`;
+  }
   function shareBar() {
     if (!Share.active && !Share.message) return '';
     if (!Share.active) return `<div class="sharebar ${Share.error ? 'bad' : 'ok'}"><p>${esc(Share.message)}</p></div>`;
@@ -472,8 +483,9 @@
         : `<span class="sb-keep">📱 Keep this screen on while you ride: phones stop sharing when the screen locks or the app is in the background.</span>
       <span class="sb-pocket"><button class="pkbtn" data-pocket>🌑 Pocket mode</button><small>Black screen, sharing continues. Saves battery.</small></span>
       <button class="link sb-bglink" data-bg="${esc(Share.busId)}">Or share with the screen fully off (free app) →</button>`}`;
+    const steps = shareSteps();
     const seatsUi = cls === 'ok' ? `<div class="seatq"><span>Seats now?</span>${SEATS.map(([k, e, l]) => `<button data-seats="${k}" class="${seatsOf(Share.busId)?.level === k ? 'on' : ''}">${e} ${l}</button>`).join('')}</div>` : '';
-    return `<div class="sharebar ${cls}"><div><b>${Share.status === 'full' ? `Waiting for a slot · Bus ${esc(Share.busId)}` : `Sharing for Bus ${esc(Share.busId)}`}</b><p>${esc(Share.message)}</p>${gpsLine}${fun}${seatsUi}</div>
+    return `<div class="sharebar ${cls}"><div><b>${Share.status === 'full' ? `Waiting for a slot · Bus ${esc(Share.busId)}` : `Sharing for Bus ${esc(Share.busId)}`}</b>${steps}<p>${esc(Share.message)}</p>${gpsLine}${fun}${seatsUi}</div>
       <span class="sb-act">${view.name !== 'route' || view.busId !== Share.busId ? '<button class="link" data-gosh>View</button>' : ''}<button class="btn-stop" data-unshare>Stop</button></span></div>`;
   }
   /* ---------- seats ---------- */
@@ -557,14 +569,6 @@
   }
   /** For everyone (most people only watch): a clear button that shows this bus on the map and keeps it in view. */
   const onMap = b => b && !b.noData && (b.status !== 'offline' || (b.lastUpdateSec ?? 1e9) < 3 * 3600); // see feed.js STALE_S
-  function seeBtn(b) {
-    if (!onMap(b)) return '';
-    const live = b.status === 'running' || b.status === 'stopped', off = b.status === 'offline';
-    const title = off ? `See where Bus ${b.id} was last seen` : `See Bus ${b.id} on the map`;
-    const sub = live ? `<i class="dot run"></i>Live · ${b.source === 'crowd' ? 'a rider on board is sharing' : 'bus phone'} · ${lastSeen(b)}`
-      : off ? `Offline · last seen ${lastSeen(b)}` : `<i class="dot est"></i>Estimated · nobody on board is sharing right now`;
-    return `<button class="seebig ${live ? 'live' : ''}" data-see="${esc(b.id)}"><span class="sb-ic">🗺️</span><span><b>${esc(title)}</b><small>${sub}</small></span><em>Show</em></button>`;
-  }
   function seeBus(id) {
     if (!map.track) return;
     if (isMobile()) setSheet(false); // first: changing the map padding would cancel the fly-to
@@ -588,12 +592,11 @@
         <small>${g ? `GPS ±${g.acc} m` : 'No GPS fix yet'}${hint ? ' · ' + hint : ''}</small></div>`;
     }
     if (show) {
-      const live = b.status === 'running' || b.status === 'stopped', off = b.status === 'offline';
-      const state = live && b.jamMin ? `<span class="pill stopped">🚦 In traffic · ${b.jamMin} min</span>` : live ? '<span class="pill running">● Live</span>' : off ? '<span class="pill offline">Offline</span>' : '<span class="pill estimated">Estimated</span>';
-      // a live position can be up to a minute old (riders send every 10 s, and a fix must pass the checks): say so when it is
-      const old = live && b.lastUpdateSec > 20 ? ` · <b class="stale">updated ${lastSeen(b)}</b>` : '';
-      const line = (off ? `Last seen ${lastSeen(b)}` : b.noRoute ? srcText(b) : b.nextStop ? `Next: ${esc(short(b.nextStop.name))} · ${b.nextEtaText}` : 'Arrived') + old;
-      html = `<div class="mc-top"><b>Bus ${esc(b.id)}</b>${state}</div><div class="mc-line">${line}</div>
+      const r = b.routeId && Feed.routes.find(x => x.id === b.routeId), ls = b.noRoute ? null : liveState(b), T = !b.noRoute && b.status !== 'offline' ? etaTarget(b, r) : null;
+      const state = ls ? `<span class="lc-state s-${ls.key}"><i></i>${esc(ls.label)}</span>${sigBars(ls.bars)}` : '';
+      const line = b.status === 'offline' ? `Last seen ${lastSeen(b)}` : b.noRoute ? srcText(b)
+        : T ? `${b.inbound ? '→' : '←'} ${T.mine ? 'Your stop' : 'Next'}: <b>${esc(short(T.stop.name))}</b> · ${fmt(T.stop.etaMin)}` : `Arrived at ${esc(short(b.to))}`;
+      html += `<div class="mc-top"><b>Bus ${esc(b.id)}</b>${state}</div><div class="mc-line">${line}</div>
         <div class="mc-btns">${map.follow ? '<span class="mc-f on">◎ Following</span>' : `<button data-mcfollow="${esc(b.id)}">◎ Follow bus</button>`}${isMobile() ? '<button data-mcdetails>Details</button>' : ''}</div>`;
     }
     el.hidden = !html;
@@ -692,9 +695,11 @@
         <span class="rbar"></span>
         <span class="rmain">
           <h3>${r.id === myRoute ? '⭐ ' : ''}${esc(r.name)}${R && R.stingy ? ' <span class="kipta" title="Treat overdue">🥲</span>' : ''}</h3>
-          ${far ? `<span class="rsub rlast">Last stop: ${esc(far.name)}</span>` : ''}
+          ${(() => { const b = live && bestBus(list), T = b && etaTarget(b, r);
+            return b && T ? `<span class="rsub rlive-line">${b.inbound ? '→' : '←'} Bus ${esc(b.id)} · ${T.mine ? 'your stop' : esc(short(T.stop.name))} in ${fmt(T.stop.etaMin)}${b.jamMin ? ' · 🚦 traffic' : ''}</span>`
+              : far ? `<span class="rsub rlast">Last stop: ${esc(far.name)}</span>` : ''; })()}
         </span>
-        <span class="rstate">${!list.length ? '<span class="pill offline">No bus</span>' : live ? '<span class="pill running">● Live</span>' : '<span class="pill offline">Offline</span>'}${ICON_CHEV}</span>
+        <span class="rstate">${!list.length ? '<span class="pill offline">No bus</span>' : live ? '<span class="pill running live-dot">Live</span>' : '<span class="pill offline">Offline</span>'}${ICON_CHEV}</span>
       </button>`;
     }).join('');
     const loose = snap.filter(b => !b.routeId);
@@ -746,15 +751,16 @@
     let html = back + `<div class="r-head" style="--route:${r ? esc(r.color) : '#9aa29b'}"><span class="rbar"></span><div class="grow1"><h2>${title}</h2>
       <span class="rsub">${r ? `${esc(short(r.stops[0].name))} <span class="arrow">⇄</span> IUBAT Campus` : 'No route assigned yet'}</span></div>
       ${r ? `<button class="star ${myRoute === r.id ? 'on' : ''}" data-star="${esc(r.id)}" aria-pressed="${myRoute === r.id}">${myRoute === r.id ? '★ My route' : '☆ My route'}</button>` : ''}</div>`;
-    html += seeBtn(b) + shareCta(b);
-    if (r) html += reputationLine(r.id) + treatBanner(r.id);
+    // Order: which bus (if several) → where it is right now (live card) → share → timetable / reminder → route extras → stops
     if (list.length > 1) html += `<div class="seg" role="tablist">${list.map(x => `<button role="tab" data-bus="${esc(x.id)}" aria-selected="${x.id === b.id}"><i class="dot ${({ running: 'run', stopped: 'stop', estimated: 'est' })[x.status] || 'off'}"></i>Bus ${esc(x.id)}</button>`).join('')}</div>`;
-    if (!b) return html + `<p class="muted-p">No bus is assigned to this route yet.</p>` + (r ? stopsOnly(r) + `<button class="fbtn sg" data-suggest="${esc(r.id)}">📍 A stop is missing? Suggest it</button>` : '');
+    if (!b) return html + (r ? reputationLine(r.id) + treatBanner(r.id) : '') + `<p class="muted-p">No bus is assigned to this route yet.</p>` + (r ? stopsOnly(r) + `<button class="fbtn sg" data-suggest="${esc(r.id)}">📍 A stop is missing? Suggest it</button>` : '');
+    html += busCard(b, r) + shareCta(b);
     const sched = schedLine(b), st = tripStatus(b, r);
     if (sched) html += `<div class="sched">${ICON_CLOCK}<span>${sched}</span></div>`;
     if (st.kind === 'soon' || st.kind === 'done') html += `<div class="tripchip ${st.kind}"><b>${esc(st.title)}</b>${st.sub ? `<span>${esc(st.sub)}</span>` : ''}</div>`;
     if (r && myRoute === r.id) html += remindRow(r);
-    return html + busDetail(b, r) + (r ? `<button class="fbtn sg" data-suggest="${esc(r.id)}">📍 A stop is missing? Suggest it</button>` + routeTop(r.id) : '') + `<button class="fbtn" data-feedback="${r ? esc(r.id) : ''}">${ico('chat')}Feedback about this route</button>`;
+    if (r) html += reputationLine(r.id) + treatBanner(r.id);
+    return html + busStops(b, r) + (r ? `<button class="fbtn sg" data-suggest="${esc(r.id)}">📍 A stop is missing? Suggest it</button>` + routeTop(r.id) : '') + `<button class="fbtn" data-feedback="${r ? esc(r.id) : ''}">${ico('chat')}Feedback about this route</button>`;
   }
   function remindRow(r) {
     const T = Feed.routeTimes(r.id), opts = r.stops.slice(0, -1).filter(s => T?.byName[s.name]?.am);
@@ -777,28 +783,56 @@
     <span class="tm two"><b>☀️ ${stopTimes(r, s.name, 'am') || '—'}</b><small>🌙 ${stopTimes(r, s.name, 'pm') || '—'}</small></span></div></li>`).join('')}</ol>
     <p class="fhint">~ = estimated from the distance along the route and the timetable.</p>`;
 
-  function busDetail(b, r) {
-    const head = `<div class="d-head"><span class="badge ${b.status}">${esc(b.id)}</span><div><h2>Bus ${esc(b.id)}</h2><span class="pill ${b.status}">${b.jamMin ? `🚦 In traffic · ${b.jamMin} min` : STATUS[b.status] + (b.atStop && b.status === 'stopped' ? ' · ' + esc(b.atStop) : '')}</span>${(b.noRoute || b.noData) ? '' : ` <span class="pill dir">${dirText(b)}</span>`}</div></div>`;
-    if (b.noData || !onMap(b)) return head + `<p class="muted-p">${b.noData ? 'No live location yet.' : `No live location right now (last seen ${lastSeen(b)}).`} The bus appears on the map as soon as the bus phone or a rider on board shares. On this bus? Tap <b>Share location</b>.</p>` + (r ? stopsOnly(r) : '');
-    if (b.noRoute) return head + `<p class="muted-p">No route assigned yet. Live position is shown on the map.</p>`;
-    const off = b.status === 'offline', est = b.status === 'estimated';
-    const next = off ? 'Offline' : (b.nextStop ? esc(b.nextStop.name) : 'Arrived');
-    const estNote = est && b.estByLast ? `<div class="estnote"><b>Live signal lost ${b.lostMin ? b.lostMin + ' min' : 'a moment'} ago.</b> The rider sharing this bus stopped or went offline${b.estHeld ? '. It was standing still (traffic or a stop), so we keep it where it was for now' : ', so we keep moving it from its last live position at its usual speed'}. It may be ahead or behind. On this bus? Share to help everyone.</div>`
-      : est ? `<div class="estnote"><b>No live signal right now.</b> This position is estimated from the timetable (left ${esc(short(b.from))} at ${t12(b.estDepart)}${b.estByStops ? ', following the stop pick-up times' : ', assuming about 22 km/h'}). The real bus may be ahead or behind.</div>` : '';
-    return `${head}${estNote}
-      <div class="journey">
-        <div class="j-ends"><div><small>From</small><b>${esc(b.from)}</b></div><div class="to"><small>To</small><b>${esc(b.to)}</b></div></div>
-        <div class="track" aria-hidden="true"><div class="fill" style="width:${(b.progress * 100).toFixed(1)}%"></div><div class="bus" style="left:${(b.progress * 100).toFixed(1)}%">${ICON_BUS}</div></div>
-        <div class="j-foot">${off ? '<b>No signal</b> · last seen ' + lastSeen(b) : '<b>' + (b.inbound ? 'Heading to campus' : 'Leaving campus') + '</b> · ' + srcText(b)}</div>
+  /**
+   * Live state of a bus in plain words, for the live card, the map card and the route list:
+   * { key: live | jam | stop | late | lost | off, label, line, bars (signal 0-3) }
+   */
+  function liveState(b) {
+    const age = b.lastUpdateSec ?? 1e9, bars = age <= 15 ? 3 : age <= 35 ? 2 : age <= 60 ? 1 : 0;
+    if (b.status === 'offline') return { key: age < 15 * 60 ? 'lost' : 'off', bars, label: age < 15 * 60 ? 'Signal lost' : 'Offline',
+      line: `Shown where it was last seen, ${lastSeen(b)}. It moves again as soon as the bus phone or a rider on board shares.` };
+    if (b.jamMin) return { key: 'jam', bars, label: `In traffic · ${b.jamMin} min`, line: `Standing still away from a stop · updated ${lastSeen(b)}` };
+    if (b.status === 'stopped') return { key: 'stop', bars, label: b.atStop ? `At ${short(b.atStop)}` : 'Stopped', line: `Waiting${b.atStop ? ' at the stop' : ''} · updated ${lastSeen(b)}` };
+    return { key: age > 25 ? 'late' : 'live', bars, label: 'Live', line: `Moving ${b.speedKmh ? b.speedKmh + ' km/h' : ''} · updated ${lastSeen(b)}` };
+  }
+  const sigBars = n => `<span class="sig b${n}" aria-label="Signal ${n} of 3"><i></i><i></i><i></i></span>`;
+  /** Where the bus gets to next that matters to me: my stop if it is still ahead, else the next stop. */
+  function etaTarget(b, r) {
+    const mine = r && myStops[r.id], m = mine && b.stops.find(x => x.name === mine && (x.state === 'next' || x.state === 'upcoming'));
+    return m ? { stop: m, mine: true } : b.nextStop ? { stop: b.nextStop, mine: false } : null;
+  }
+  const srcLine = b => { const n = Feed.riders[b.id] || 0;
+    return b.source === 'crowd' ? `👥 A rider on board${n > 1 ? ` · ${n} sharing` : ''}` : b.source === 'device' ? `📡 Bus phone${n ? ` · ${n} rider${n > 1 ? 's' : ''} on standby` : ''}` : srcText(b); };
+
+  /** The live card of a bus: state, direction, ETA to my stop / the next stop, progress along the route, source */
+  function busCard(b, r) {
+    if (b.noData || !onMap(b)) {
+      const head = `<div class="livecard s-off"><div class="lc-top"><span class="lc-badge">${esc(b.id)}</span><div class="lc-title"><b>Bus ${esc(b.id)}</b><span>No live location ${b.noData ? 'yet' : `(last seen ${lastSeen(b)})`}</span></div>${sigBars(0)}</div>
+        <p class="lc-help">The bus appears on the map the moment the bus phone or a rider on board shares. On this bus? Tap <b>Share location</b>.</p></div>`;
+      return head;
+    }
+    if (b.noRoute) return `<div class="livecard"><div class="lc-top"><span class="lc-badge">${esc(b.id)}</span><div class="lc-title"><b>Bus ${esc(b.id)}</b><span>No route assigned yet</span></div></div><p class="lc-help">Live position is shown on the map.</p></div>`;
+    const ls = liveState(b), off = b.status === 'offline', T = etaTarget(b, r), pct = v => (v * 100).toFixed(1) + '%';
+    const eta = T && !off ? `<div class="lc-eta"><strong>${fmt(T.stop.etaMin)}</strong><span>to <b>${esc(short(T.stop.name))}</b>${T.mine ? ' <em class="tag mine">My stop</em>' : ''}<br><small>≈ ${clock(Date.now() + Feed.offset + T.stop.etaMin * 60e3)}${b.destEta && T.stop !== b.stops[b.stops.length - 1] ? ` · ${esc(short(b.to))} in ${b.destEtaText}` : ''}</small></span></div>`
+      : !off && !b.nextStop ? `<div class="lc-eta"><strong>Arrived</strong><span>at <b>${esc(short(b.to))}</b></span></div>` : '';
+    const myS = r && myStops[r.id];
+    const ticks = b.stops.map(x => `<i class="tk ${x.state === 'passed' || x.state === 'here' ? 'done' : ''}${x.name === myS ? ' me' : ''}" style="left:${pct(x.frac)}" title="${esc(x.name)}"></i>`).join('');
+    return `<div class="livecard s-${ls.key}" style="--route:${r ? esc(r.color) : 'var(--green)'}">
+        <div class="lc-top"><span class="lc-badge">${esc(b.id)}</span>
+          <div class="lc-title"><b>Bus ${esc(b.id)} <span class="lc-state"><i></i>${esc(ls.label)}</span></b><span class="lc-dir">${b.inbound ? '→' : '←'} To ${esc(b.to)}</span></div>${sigBars(ls.bars)}</div>
+        ${eta}
+        <div class="lc-track" aria-hidden="true"><div class="fill" style="width:${pct(b.progress)}"></div>${ticks}<div class="bus" style="left:${pct(b.progress)}">${ICON_BUS}</div></div>
+        <div class="lc-ends"><span>${esc(short(b.from))}</span><span>${esc(short(b.to))}</span></div>
+        <div class="lc-foot"><span>${off ? esc(ls.line) : `${esc(ls.line)}<br>${srcLine(b)}`}</span><button class="lc-follow" data-see="${esc(b.id)}">◎ ${off ? 'Last seen' : 'Follow'}</button></div>
       </div>
-      ${seatsPill(b.id) ? `<div class="seatline">${seatsPill(b.id)}</div>` : ''}${thankBtn(b)}
-      <div class="stats">
-        <div class="stat hot"><small>Arrives in</small><strong>${b.destEtaText}</strong></div>
-        <div class="stat warm"><small>Next stop</small><strong style="font-size:16px">${next}</strong>${!off && b.nextStop ? `<em> · ${b.nextEtaText}</em>` : ''}</div>
-        <div class="stat"><small>Speed</small><strong>${est ? '—' : `${b.speedKmh} <em>km/h</em>`}</strong></div>
-        <div class="stat"><small>${est ? 'Last live signal' : 'Last update'}</small><strong style="font-size:16px">${lastSeen(b)}</strong></div>
-      </div>
-      <div class="section-title">Route stops</div>
+      ${seatsPill(b.id) ? `<div class="seatline">${seatsPill(b.id)}</div>` : ''}${thankBtn(b)}`;
+  }
+  /** The stops of a bus's current trip: passed, here, next (with live ETAs) */
+  function busStops(b, r) {
+    if (b.noData || !onMap(b)) return r ? stopsOnly(r) : '';
+    if (b.noRoute) return '';
+    const off = b.status === 'offline';
+    return `<div class="section-title">Route stops</div>
       <ol class="timeline">
         ${b.stops.map(s => `
           <li class="${s.state}"><i></i>

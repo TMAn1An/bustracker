@@ -1,15 +1,16 @@
 /*
- * Feed: polls bus positions every 4 s, matches them to the route to work out
- * direction (inbound/outbound), progress and ETA, and gives the map smooth positions.
+ * Feed: polls bus positions (every 8 s while a bus is live), matches them to the route to work out
+ * direction (to / from campus), progress and ETA, and gives the map smooth positions along the road.
  */
 (function () {
-  // Free-tier friendly: positions arrive every ~10 s and the app polls every 8 s; between updates the bus is
-  // moved along its route at its last known speed (dead reckoning), so it still looks live.
-  // A bus moves on the map only when a real location arrives (bus phone or a verified rider): no timetable estimates,
-  // no pushing it ahead between updates. Without a live signal it stays where it was last seen (grey, "Offline"),
-  // and after STALE_S it is not drawn at all. ESTIMATE / PREDICT switch the old behaviour back on.
-  const ESTIMATE = false, PREDICT = false, STALE_S = 3 * 3600;
-  const POLL_MS = 8000, PREDICT_MAX_S = 12, OFFLINE_S = 60, STOP_R = 60, MOVING = 1.0, STILL_M = 12, JAM_HOLD_S = 300; // m/s
+  // A bus moves on the map only on real locations (bus phone or a verified rider; the server picks one leader per bus).
+  // Between two locations it glides ALONG THE ROAD (not in a straight line through buildings): toward the newest
+  // location, and at most GLIDE_S further at its measured speed, which is 0 in a traffic jam. It never slides
+  // backwards for a small correction (it waits for the real position to catch up instead).
+  // No timetable estimates: without a live signal it stays where it was last seen (grey, "Offline"),
+  // and after STALE_S it is not drawn at all. ESTIMATE switches the old timetable estimate back on.
+  const ESTIMATE = false, STALE_S = 3 * 3600, GLIDE_S = 6, EASE_S = 4, HOLD_BACK_M = 40, SNAP_M = 1500;
+  const POLL_MS = 8000, FOCUS_POLL_MS = 5000, OFFLINE_S = 60, STOP_R = 60, MOVING = 1.0, STILL_M = 12, JAM_HOLD_S = 300; // m/s
   const rad = Math.PI / 180;
   let lat0 = 23.8882, lng0 = 90.3906, kx = 111320 * Math.cos(lat0 * rad), ky = 110574;
   const xy = (lng, lat) => [(lng - lng0) * kx, (lat - lat0) * ky];
@@ -74,9 +75,25 @@
     return best;
   }
 
+  /** Nearest point, preferring the one close to where the bus is expected (roads driven twice); same as server/_geo.js projectNear. */
+  function projectNear(r, px, py, expect, reach = Infinity) {
+    const g = project(r, px, py);
+    if (expect == null || !Number.isFinite(expect)) return g;
+    let best = null;
+    for (let i = 1; i < r.xy.length; i++) {
+      if (r.cum[i] < expect - reach || r.cum[i - 1] > expect + reach) continue;
+      const [ax, ay] = r.xy[i - 1], [bx, by] = r.xy[i], dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2));
+      const x = ax + dx * t, y = ay + dy * t, d = Math.hypot(px - x, py - y), sv = r.cum[i - 1] + t * Math.sqrt(l2);
+      const score = d + 0.08 * Math.abs(sv - expect);
+      if (!best || score < best.score) best = { dist: d, s: sv, x, y, bearing: (Math.atan2(dx, dy) / rad + 360) % 360, score };
+    }
+    return best && best.dist <= g.dist + 40 ? best : g;
+  }
+
   const Feed = {
     campus: null, routes: [], notices: [], crowdEnabled: false, rev: null, offset: 0, ok: true, onStatus: () => {}, onRoutes: () => {}, onPoll: () => {},
-    state: new Map(), timer: null, running: false, trips: new Map(), riders: {}, windows: { am: [360, 720], pm: [1020, 1320] }, turnstile: null,
+    state: new Map(), timer: null, running: false, focus: null, trips: new Map(), riders: {}, windows: { am: [360, 720], pm: [1020, 1320] }, turnstile: null,
     calendar: { openDays: [6, 0, 1, 2, 3], special: {} }, boost: null,
     parseDays, hm,
     /** Bangladesh time now (server clock): { day: weekday 0-6, min: minutes since midnight } */
@@ -156,10 +173,10 @@
       const old = this.state, next = new Map();
       j.buses.forEach(b => {
         const r = routes.find(x => x.id === b.routeId) || null, prev = old.get(b.id);
-        next.set(b.id, { id: b.id, r, fix: prev?.fix || null, dir: prev?.dir ?? 1, ema: prev?.ema ?? 22 / 3.6, disp: prev?.disp || null, routeChanged: prev && prev.r !== r });
+        next.set(b.id, { id: b.id, r, fix: prev?.fix || null, dir: prev?.dir ?? 1, ema: prev?.ema ?? 22 / 3.6, disp: prev?.disp || null, ds: prev?.ds ?? null, gotAt: prev?.gotAt, stillSince: prev?.stillSince ?? null, routeChanged: prev && prev.r !== r });
         const st = next.get(b.id);
         st.schedule = { departStart: b.departStart, departCampus: b.departCampus, days: b.days };
-        if (st.routeChanged && st.fix) { st.fix = null; st.disp = null; } // re-match on the next fix
+        if (st.routeChanged && st.fix) { st.fix = null; st.disp = null; st.ds = null; } // re-match on the next fix
       });
       this.state = next;
       this.crowdEnabled = !!j.crowdEnabled;
@@ -185,6 +202,8 @@
     },
     _delay() {
       let live = false; this.state.forEach(st => { if (st.fix && this._age(st) < 90) live = true; });
+      const f = this.focus && this.state.get(this.focus);
+      if (f && f.fix && this._age(f) < 90) return FOCUS_POLL_MS; // watching this live bus: smoother and closer to real time
       if (live || window.Share?.active || Object.keys(this.riders).length) return POLL_MS; // someone is sharing: stay close to live
       const m = this.now().min, soon = [...this.state.values()].some(st => [st.schedule?.departStart, st.schedule?.departCampus].some(t => { const d = hm(t); return d != null && m >= d - 30 && m < d; }));
       return this.legNow() || soon ? 15000 : 60000;
@@ -213,48 +232,69 @@
         if (!st.disp) st.disp = { lng: f.lng, lat: f.lat, heading: st.fix.tHead };
         return;
       }
-      const p = xy(f.lng, f.lat), pr = project(st.r, p[0], p[1]);
+      const p = xy(f.lng, f.lat), gap = st.fix ? Math.max(0, (f.ts - st.fix.ts) / 1000) : 0;
+      const pr = projectNear(st.r, p[0], p[1], st.fix && st.fix.off < 80 && gap < 600 ? st.fix.s : null, 300 + 36 * gap);
       // Standing still (traffic jam, waiting at a stop): it moved less than STILL_M along the road since the last fix.
       // Then the speed is 0 whatever the phone reported, so the map shows it stopped and does not push it forward.
       if (st.fix && pr.dist < 50 && st.fix.off < 50) {
         const dts = (f.ts - st.fix.ts) / 1000;
         if (dts >= 4 && dts <= 60 && Math.abs(pr.s - st.fix.s) < STILL_M) f = { ...f, speed: 0 };
       }
-      // direction: use GPS heading when moving, otherwise compare with the previous position along the route
-      if (f.speed > MOVING && f.heading != null) st.dir = Math.abs(angDiff(f.heading, pr.bearing)) < 90 ? 1 : -1;
-      else if (st.fix && Math.abs(pr.s - st.fix.s) > 15) st.dir = pr.s > st.fix.s ? 1 : -1;
+      // direction: from the server (it follows the bus along the road), else movement along the route, else GPS heading
+      if (f.dir === 1 || f.dir === -1) st.dir = f.dir;
+      else if (st.fix && Math.abs(pr.s - st.fix.s) > 25) st.dir = pr.s > st.fix.s ? 1 : -1;
+      else if (!st.fix && f.speed > MOVING && f.heading != null) st.dir = Math.abs(angDiff(f.heading, pr.bearing)) < 90 ? 1 : -1;
       if (f.speed > 1.5) st.ema += (f.speed - st.ema) * 0.2;
       const onRoad = pr.dist < 50;
       const [lng, lat] = onRoad ? ll(pr.x, pr.y) : [f.lng, f.lat];
       const still = f.speed != null && f.speed < MOVING;
-      st.stillSince = still ? (st.stillSince && st.fix ? st.stillSince : f.ts) : null;
+      st.stillSince = still ? (f.stillSince || (st.stillSince && st.fix ? st.stillSince : f.ts)) : null;
       st.fix = { ...f, s: pr.s, off: pr.dist, tLng: lng, tLat: lat, tHead: onRoad ? (st.dir > 0 ? pr.bearing : (pr.bearing + 180) % 360) : (f.heading ?? 0) };
+      // when it arrived here: gliding is timed from this. gap: usual time between new locations (bus phone 10 s, rider 5 s, + polling)
+      const nowP = performance.now();
+      if (st.gotAt) st.gap = Math.max(4, Math.min(15, (st.gap || 9) * 0.7 + ((nowP - st.gotAt) / 1000) * 0.3));
+      st.gotAt = nowP;
       if (!st.disp) st.disp = { lng, lat, heading: st.fix.tHead };
     },
 
-    /** Call every frame: smoothed positions (live fix, else timetable estimate, else last known) */
+    /** Call every frame: smoothed positions, gliding along the road between real locations (see the top of this file) */
     positions(dt) {
-      const k = 1 - Math.exp(-dt / 0.9), out = [];
+      const k = 1 - Math.exp(-dt / 0.9), out = [], nowP = performance.now();
       this.state.forEach((st, id) => {
         let status = this._status(st), tLng, tLat, tHead;
         const est = ESTIMATE && status === 'offline' ? this._estimate(st) : null;
         if (!est && status === 'offline' && st.fix && this._age(st) > STALE_S) return; // last seen hours ago: not on the map
-        if (est) { status = 'estimated'; tLng = est.lng; tLat = est.lat; tHead = est.heading; }
-        else if (st.fix) {
-          tLng = st.fix.tLng; tLat = st.fix.tLat; tHead = st.fix.tHead;
-          // dead reckoning: keep a moving bus moving along its route between updates
-          const f = st.fix, age = Math.min(PREDICT_MAX_S, this._age(st));
-          if (PREDICT && st.r && status === 'running' && f.speed > MOVING && f.off < 50) {
-            const p = pointAt(st.r, f.s + st.dir * f.speed * age);
-            tLng = p.lng; tLat = p.lat; tHead = st.dir > 0 ? p.bearing : (p.bearing + 180) % 360;
-          }
+        const f = st.fix;
+        if (!est && f && st.r && f.off < 50) {
+          // on the road: move along it. Target = newest location, plus a little further at the measured speed while it is moving.
+          // glide on for about one update interval at the measured speed (0 in a jam), then wait for the next real location
+          // (past the usual interval it slows down smoothly and stops at most EASE_S later, instead of freezing abruptly)
+          const lim = Math.max(GLIDE_S, st.gap || 0), raw = Math.max(0, (nowP - (st.gotAt || nowP)) / 1000);
+          const since = raw <= lim ? raw : lim + EASE_S * (1 - Math.exp(-(raw - lim) / EASE_S));
+          const v = status === 'running' && f.speed > MOVING ? Math.min(f.speed, 25) * 0.9 : 0;
+          const target = Math.max(0, Math.min(st.r.length, f.s + st.dir * v * since));
+          if (st.ds == null || Math.abs(target - st.ds) > SNAP_M) st.ds = target;
+          const ahead = st.dir * (target - st.ds);
+          // behind the target: move at the bus's speed plus a gentle catch-up (no sudden leaps);
+          // slightly ahead of it (glided a bit too far): wait for it; far ahead (a real correction): go back
+          if (ahead > 0) st.ds += st.dir * Math.min(ahead, (v + ahead / 2.5 + 0.5) * dt);
+          else if (ahead < -HOLD_BACK_M) st.ds += (target - st.ds) * (1 - Math.exp(-dt / 1.2));
+          const p = pointAt(st.r, st.ds);
+          tLng = p.lng; tLat = p.lat; tHead = st.dir > 0 ? p.bearing : (p.bearing + 180) % 360;
+          if (!st.disp) st.disp = { lng: tLng, lat: tLat, heading: tHead };
+          const d = st.disp; d.lng = tLng; d.lat = tLat; d.heading = (d.heading + angDiff(tHead, d.heading) * (1 - Math.exp(-dt / 0.35)) + 360) % 360;
+          out.push({ id, lng: d.lng, lat: d.lat, heading: d.heading, color: st.r.color, routeId: st.r.id, status, dir: st.dir, age: this._age(st) });
+          return;
         }
+        st.ds = null;
+        if (est) { status = 'estimated'; tLng = est.lng; tLat = est.lat; tHead = est.heading; }
+        else if (f) { tLng = f.tLng; tLat = f.tLat; tHead = f.tHead; }
         else return;
         if (!st.disp) st.disp = { lng: tLng, lat: tLat, heading: tHead };
         const d = st.disp;
         d.lng += (tLng - d.lng) * k; d.lat += (tLat - d.lat) * k;
         d.heading = (d.heading + angDiff(tHead, d.heading) * k + 360) % 360;
-        out.push({ id, lng: d.lng, lat: d.lat, heading: d.heading, color: st.r ? st.r.color : '#6b766f', routeId: st.r ? st.r.id : null, status });
+        out.push({ id, lng: d.lng, lat: d.lat, heading: d.heading, color: st.r ? st.r.color : '#6b766f', routeId: st.r ? st.r.id : null, status, dir: st.dir, age: this._age(st) });
       });
       return out;
     },
@@ -348,7 +388,7 @@
         let state = nextIdx === -1 || i < nextIdx ? 'passed' : i === nextIdx ? 'next' : 'upcoming';
         if (here === x) state = 'here';
         const eta = state === 'passed' || state === 'here' ? 0 : ahead(x) / v / 60 + Math.max(0, i - nextIdx) * 0.4;
-        return { name: x.name, state, etaMin: eta, time: x.time || null };
+        return { name: x.name, state, etaMin: eta, time: x.time || null, frac: Math.max(0, Math.min(1, (dir > 0 ? x.s : r.length - x.s) / r.length)) };
       });
       const nextStop = nextIdx === -1 ? null : stops[nextIdx];
       const destEta = nextIdx === -1 ? 0 : stops[stops.length - 1].etaMin;

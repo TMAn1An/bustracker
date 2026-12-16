@@ -1,5 +1,5 @@
-import { saveFix, db, ensureSchema } from './_lib.js';
-import { deviceTrip } from './_social.js';
+import { db, ensureSchema, sha256, num } from './_lib.js';
+import { deviceFix } from './_track.js';
 import { crowdFix } from './share.js';
 
 // Traccar Client app (OsmAnd protocol). Two senders use it:
@@ -31,10 +31,10 @@ export default async function handler(req, res) {
     await ensureSchema();
     const u = (await db().execute({ sql: 'SELECT id, bg_bus FROM users WHERE bg_token = ?', args: [f.id] })).rows[0];
     if (!u || !u.bg_bus) return res.status(200).send('Unknown ID');
-    const r = await crowdFix(u.id, { busId: u.bg_bus, lat: f.lat, lng: f.lng, acc: f.acc ?? 30, speed: f.speed ?? undefined, heading: f.heading ?? undefined });
+    const r = await crowdFix(u.id, { busId: u.bg_bus, lat: f.lat, lng: f.lng, acc: f.acc ?? 30, speed: f.speed ?? undefined, heading: f.heading ?? undefined, ts: f.ts });
     return res.status(200).send(r.json.status || r.json.error || 'OK');
   }
-  const r = await saveFix({ token: f.id, lat: f.lat, lng: f.lng, heading: f.heading, acc: f.acc, speed: f.speed, ts: f.ts });
-  if (r.bus) await deviceTrip(r.bus, Number(f.lat), Number(f.lng));
+  await ensureSchema();
+  const r = await deviceFix({ token: f.id, lat: f.lat, lng: f.lng, heading: f.heading, acc: f.acc, speed: f.speed, ts: f.ts }, { sha256, num });
   res.status(r.status).send(r.error || 'OK');
 }

@@ -781,3 +781,69 @@ button.daybar { width: 100%; text-align: left; font: inherit; font-size: 13.5px;
 .mapcard .mc-share span { color: var(--ink-2); } .mapcard .mc-share small { color: var(--muted); font-size: 12px; }
 .updbar { position: fixed; left: 50%; top: calc(env(safe-area-inset-top) + 64px); transform: translateX(-50%); z-index: 1500; border: 0; border-radius: 999px;
   background: var(--ink); color: #fff; font: 500 14px/1 var(--font); padding: 11px 18px; box-shadow: 0 8px 24px rgba(0, 0, 0, .25); white-space: nowrap; }
+
+/* ================= Live tracking (live card, signal, share steps) ================= */
+/* The live card: where the bus is right now, in one glance */
+.livecard { --route: var(--green); position: relative; margin: 12px 0 10px; padding: 14px 14px 12px; border-radius: 16px; background: #fff;
+  border: 1px solid var(--line); box-shadow: 0 6px 18px -10px rgba(16, 24, 20, .25); overflow: hidden; }
+.livecard::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 4px; background: var(--route); opacity: .9; }
+.lc-top { display: flex; align-items: center; gap: 12px; }
+.lc-badge { flex: none; width: 46px; height: 46px; border-radius: 13px; display: grid; place-items: center; font: 750 19px/1 var(--font);
+  font-variant-numeric: tabular-nums; color: #fff; background: var(--route); box-shadow: inset 0 -3px 0 rgba(0, 0, 0, .12); }
+.s-off .lc-badge, .s-lost .lc-badge { background: #9aa29b; }
+.lc-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.lc-title > b { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; letter-spacing: -.01em; }
+.lc-title > span { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lc-dir { color: var(--ink-2) !important; font-weight: 600; }
+.lc-state { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 650; padding: 3px 9px 3px 8px; border-radius: 99px;
+  background: #e8f6ed; color: #12803a; letter-spacing: .01em; }
+.lc-state i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.s-live .lc-state i, .lc-state.s-live i { animation: ping 1.6s infinite; box-shadow: 0 0 0 0 rgba(23, 163, 74, .5); }
+.s-late .lc-state, .lc-state.s-late { background: #eef6e8; color: #4c7a12; }
+.s-jam .lc-state, .lc-state.s-jam, .s-stop .lc-state, .lc-state.s-stop { background: #fdf3d7; color: #8a5f00; }
+.s-lost .lc-state, .lc-state.s-lost { background: #fdebea; color: #b42318; }
+.s-off .lc-state, .lc-state.s-off { background: #eef0ed; color: #667068; }
+/* signal bars: how fresh the location is (3 = under 15 s) */
+.sig { flex: none; display: inline-flex; align-items: flex-end; gap: 2px; height: 16px; padding: 0 2px; }
+.sig i { width: 4px; border-radius: 1px; background: #d7ddd5; }
+.sig i:nth-child(1) { height: 6px; } .sig i:nth-child(2) { height: 11px; } .sig i:nth-child(3) { height: 16px; }
+.sig.b1 i:nth-child(-n+1), .sig.b2 i:nth-child(-n+2), .sig.b3 i { background: var(--ok); }
+.sig.b1 i:nth-child(1) { background: var(--amber); }
+.lc-eta { display: flex; align-items: center; gap: 12px; margin: 14px 2px 4px; }
+.lc-eta strong { font-size: 30px; line-height: 1; font-weight: 750; letter-spacing: -.02em; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lc-eta span { font-size: 13.5px; color: var(--ink-2); line-height: 1.35; }
+.lc-eta small { color: var(--muted); font-size: 12.5px; }
+.lc-eta .tag { font-style: normal; font-size: 11px; font-weight: 650; padding: 1px 6px; border-radius: 5px; background: #fff4cc; color: #7a5a00; }
+.s-lost .lc-eta strong, .s-off .lc-eta strong { color: var(--muted); }
+.lc-track { position: relative; height: 8px; margin: 22px 12px 8px; border-radius: 99px; background: #e8ece6; }
+.lc-track .fill { position: absolute; inset: 0 auto 0 0; border-radius: 99px; background: var(--route); transition: width 1s linear; }
+.lc-track .tk { position: absolute; top: 50%; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; background: #fff; border: 2px solid #c3cbc1; }
+.lc-track .tk.done { border-color: var(--route); background: var(--route); }
+.lc-track .tk.me { width: 14px; height: 14px; margin: -7px 0 0 -7px; border: 3px solid #e2a500; background: #fff; z-index: 1; }
+.lc-track .bus { position: absolute; top: 50%; z-index: 2; width: 30px; height: 30px; transform: translate(-50%, -50%); display: grid; place-items: center;
+  background: var(--route); color: #fff; border: 3px solid #fff; border-radius: 50%; box-shadow: 0 2px 6px rgba(16, 24, 20, .3); transition: left 1s linear; }
+.lc-track .bus .i { width: 15px; height: 15px; }
+.s-live .lc-track .bus::after { content: ""; position: absolute; inset: -5px; border-radius: 50%; border: 2px solid var(--route); animation: lcpulse 1.8s ease-out infinite; }
+@keyframes lcpulse { from { transform: scale(.9); opacity: .8; } to { transform: scale(1.6); opacity: 0; } }
+.s-off .lc-track .bus, .s-lost .lc-track .bus { background: #9aa29b; }
+.lc-ends { display: flex; justify-content: space-between; gap: 10px; font-size: 11.5px; color: var(--muted); margin: 0 2px 10px; }
+.lc-ends span { max-width: 48%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lc-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 12.5px; color: var(--muted); line-height: 1.45; }
+.lc-follow { flex: none; border: 0; border-radius: 10px; padding: 9px 14px; font: 650 13.5px/1 var(--font); color: #fff; background: var(--ink); cursor: pointer; }
+.lc-follow:hover { background: #000; }
+.lc-help { margin: 10px 2px 0; font-size: 13px; color: var(--ink-2); line-height: 1.5; }
+/* route list: live line under the route name */
+.rlive-line { color: var(--green) !important; font-weight: 600; }
+.pill.live-dot::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: ping 1.6s infinite; box-shadow: 0 0 0 0 rgba(23, 163, 74, .5); }
+/* map card: state + signal */
+.mc-top .lc-state { margin-left: 8px; }
+.mc-top .sig { margin-left: auto; }
+/* share: GPS → on route → riding → live */
+.shsteps { display: flex; gap: 4px; list-style: none; margin: 8px 0 2px; padding: 0; flex-wrap: wrap; }
+.shsteps li { font-size: 11.5px; font-weight: 600; padding: 3px 8px; border-radius: 99px; background: rgba(0, 0, 0, .05); color: var(--muted); }
+.shsteps li.done { background: #d9f0e0; color: #12803a; }
+.shsteps li.cur { background: #fff; color: var(--ink); box-shadow: inset 0 0 0 1.5px var(--amber); }
+/* map pins: a live bus pulses; a location older than 25 s fades a little */
+.bus-pin.running:not(.sel)::before { content: ""; position: absolute; left: 50%; bottom: -24px; width: 14px; height: 14px; margin-left: -7px; border-radius: 50%; border: 2px solid var(--route, var(--green)); animation: pulse 2.2s infinite; }
+.bus-pin.stale b { opacity: .78; }
+@media (prefers-reduced-motion: reduce) { .lc-state i, .pill.live-dot::before, .bus-pin::before, .lc-track .bus::after { animation: none !important; } .lc-track .bus, .lc-track .fill { transition: none; } }

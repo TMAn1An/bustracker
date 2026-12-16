@@ -110,6 +110,7 @@
         // and the pins would then stack in the page layout instead of sitting on the map
         if (e.status !== b.status) { if (e.status) e.el.classList.remove(e.status); e.el.classList.add(b.status); e.status = b.status; }
         e.el.classList.toggle('sel', b.id === this.selected);
+        e.el.classList.toggle('stale', b.status !== 'offline' && b.age > 25); // the location is getting old: fade a little
         e.el.style.setProperty('--route', b.color);
         e.el.style.zIndex = b.id === this.selected ? 5 : 1;
         feats.push(this._box(b));

@@ -74,10 +74,10 @@ This project is MIT licensed: use it, change it, ship it. If it helps your campu
 
 ## How it works
 ```
-Riders' phones ──verified GPS──▶ /api/share ─┐
-Bus phone (optional) ──GPS────▶ /api/track ─┼─▶ Turso (SQLite at the edge)
-                                            │
-Students' app ◀──poll 8–60 s── /api/buses ──┘      Cron (every minute) ──▶ Web Push reminders
+Riders' phones ──GPS──▶ /api/share (verify ride) ─┐
+Bus phone (optional) ──GPS──▶ /api/track ──────────┼─▶ tracking engine (one leader per bus) ─▶ Turso (SQLite at the edge)
+                                                   │
+Students' app ◀──poll 5–60 s── /api/buses ─────────┘      Cron (every minute) ──▶ Web Push reminders
 Admin dashboard ──▶ /api/admin                     Map: MapLibre + OpenFreeMap (OpenStreetMap), routes snapped with OSRM
 ```
 Plain JavaScript, no framework and no build step: `index.html` + `js/` (app), `api/` (serverless handlers that run on Cloudflare Workers,
@@ -127,17 +127,40 @@ The first stop is marked **START** on the map. Save to re-snap the route to the 
 ## Crowd mode: students share the bus location
 A signed-in student on the bus can tap **Share location** on that bus's page. No extra bus device is needed; others then see the bus move.
 Every fix is checked on the server (`server/share.js`) before anyone else sees it:
-- GPS accuracy must be 60 m or better, and the phone must be within about 80 m of the route's road;
-- it must travel at least 400 m along the route over at least 90 s at vehicle speed (8–120 km/h), so sharing from home beside the highway never qualifies;
-- impossible jumps (over 120 km/h between fixes) are ignored; sitting still for 6 min (e.g. got off the bus) pauses the share;
-- with several riders, the one verified first wins and a newcomer more than 500 m away from it is ignored;
-- the official bus phone always has priority, and riders become a standby backup;
+- GPS accuracy must be 60 m or better, and the phone must be within about 80 m of the route's road (one stray fix of a verified rider,
+  e.g. between tall buildings, is ignored rather than ending the ride);
+- **riding, not sitting at home or walking**: 400 m along the route in one direction (at least 60 s), with at least one stretch at vehicle
+  speed (12 km/h or more over 20–60 s). This works in stop-and-go Dhaka traffic, where an average-speed rule never verified anyone.
+  Faster ways in: a rider who already rode this bus today and is where the bus can be by now, or a rider who moves together with the bus
+  for 30 s while the bus phone or another verified rider shows it moving;
+- impossible jumps (over 130 km/h between fixes, measured by when the fixes were *taken*) are ignored; not moving along the road for
+  15 min (got off the bus) pauses the share, while a bus in a jam stays on the map as **In traffic · 12 min**;
+- the bus is tracked **in both directions**: driving to the start of its route in the morning or doing a second pick-up round after reaching
+  campus, it stays live for everyone (XP counts on the trip direction only);
+- late and out-of-order fixes (slow mobile network) are ignored, so the bus never jumps backwards;
 - **at most 3 riders share one bus at a time**: a 4th rider sees "3 riders are already sharing" and waits; when someone stops or goes offline
-  (no update for 30 s) the next waiting rider gets the slot automatically. Riders still being checked hold a slot for at most 5 minutes,
+  (no update for 30 s) the next waiting rider gets the slot automatically. Riders still being checked hold a slot for at most 10 minutes,
   so someone "sharing" from home cannot block real riders (`node scripts/test-slots.js` tests this locally);
 - other students never see who is sharing; the admin **Sharing** tab shows sharers and can block them or switch the mode off.
-Limitation: a fake-GPS app that imitates a moving bus along the route cannot be fully detected from a web app; the rules above, first-verified-wins and admin blocking limit the damage.
+Limitation: a fake-GPS app that imitates a moving bus along the route cannot be fully detected from a web app; the rules above, one leader per bus and admin blocking limit the damage.
 Test locally: `npm run dev`, then `node scripts/simulate-crowd.js` (five simulated riders: honest, at home, off route, jumping, conflicting; prints XP and the leaderboard).
+
+## Tracking engine: one leader per bus (`server/_track.js`)
+The bus phone and the riders' phones all go through one engine that decides where each bus is:
+- **One leader per bus moves it.** The bus phone leads while it is on the route; riders are its standby. If the bus phone lies in a depot or a
+  driver's pocket away from the route, a verified rider on the route takes over. Among riders the current leader keeps leading while their
+  phone sends; the others take over within 20 s if it stops. (Before, every rider's fix and the bus phone overwrote each other, so the bus
+  jittered back and forth.) A rider's app shows *Live* (your phone moves the bus) or *Standby*.
+- **Time of a fix = when it was taken.** Apps send how old each fix is (`age`), so a phone clock that runs fast or slow no longer freezes the bus,
+  and a fix delivered late never replaces a newer one. Apps send one request at a time.
+- **Where along the road.** Each position is stored with its distance along the route (`s`), direction (`dir`) and a measured speed, matched
+  with continuity (`projectNear` in `server/_geo.js` and `js/feed.js`): a road driven twice (out and back to a stop on a side road, loops)
+  no longer flips the bus or its direction.
+- **Trips** (waiting → live → arrived) follow the direction the bus actually drives; an arrived trip that leaves and comes back far from its
+  destination is live again (second round).
+- `node scripts/test-tracking.js` replays 12 real-world situations with a fake clock (stop-and-go traffic, a 10-minute jam, a side road, a bus
+  driving the other way, a slow network, two noisy riders, a second round, a bus phone with a fast clock, a bus phone left in the depot,
+  someone sharing from home, someone walking along the road) and fails if the bus is not shown live, jumps back, or a non-rider moves it.
 
 ## Open portal: contributors, leaderboard and treats
 The student database has not arrived yet, so the app is open to everyone. Viewing needs nothing; **sharing needs a username** (no password).
@@ -242,9 +265,15 @@ never while the app is hidden. Leaderboards are cached 20 s per Worker instance 
 100,000 requests/day, Workers Paid ($5/month, 10M requests) removes the limit.
 
 ## No guessing: buses move only on real locations
-Timetable estimates and "keep moving from the last live position" are switched off (`ESTIMATE` / `PREDICT` in `js/feed.js`):
-a bus moves on the map only when the bus phone or a verified rider sends a location. Without a live signal it stays where it was last
-seen (grey, **Offline**, "last seen 5 min ago"), and after 3 hours it is not drawn at all. Stop times (☀️/🌙) are still shown as the timetable.
+Timetable estimates are switched off (`ESTIMATE` in `js/feed.js`): a bus moves on the map only on a real location from the bus phone or a
+verified rider. Between two locations it **glides along the road** (never in a straight line through buildings) toward the newest location
+and about one update interval further at its *measured* speed, which is 0 in a jam; it never slides backwards for a small correction.
+The bus you are looking at is polled every 5 s (others every 8 s). Without a live signal it stays where it was last seen (**Signal lost**,
+then **Offline**, "last seen 5 min ago"), and after 3 hours it is not drawn at all. Stop times (☀️/🌙) are still shown as the timetable.
+
+**On screen**: a route's *live card* shows the state (Live · In traffic · At a stop · Signal lost · Offline), signal bars for how fresh the
+location is, the direction, the ETA to *your stop* (or the next stop) with the clock time, progress along the route with every stop, and
+the source (bus phone / a rider on board). While sharing, the share bar shows the steps GPS → On route → Riding (x/400 m) → Live.
 
 ## 3D buses and timetable estimates (switched off)
 - Buses are drawn as real 3D models (yellow IUBAT bus with windows, wheels, red stripe and lights) using three.js inside a MapLibre
